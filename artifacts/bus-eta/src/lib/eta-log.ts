@@ -14,7 +14,7 @@ export function sample(view: View, at: number) {
     receivedAt: data?.receivedAt, generatedAt: data?.generatedAt,
     via: data?.via, availability: data?.availability,
     primaryFirst: data?.primaryFirst, check: data?.check, reason: data?.checkReason,
-    checkedAt: data?.checkedAt,
+    checkedAt: data?.checkedAt, disruption: data?.disruption,
     forecasts: data?.entries.slice(0, 6).map(e => ({
       eta: e.eta, scheduled: scheduled(e), dataTime: e.data_timestamp,
     })),
@@ -45,7 +45,7 @@ export class RecentSamples {
     if (last && last.at <= at && at - last.at < 15_000 && last.status === view.status &&
         last.receivedAt === view.data?.receivedAt && last.visible?.length === view.rows.length) return;
     this.bySource.set(key, [...history.filter(s => at >= s.at && at - s.at <= SAMPLE_WINDOW),
-      sample(view, at)].slice(-64));
+      sample(view, at)].slice(-96));
   }
 
   capture(keys: string[], at: number) {

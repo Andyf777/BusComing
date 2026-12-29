@@ -44,7 +44,7 @@ export const MAX_FEED_AGE = 90_000;
 export const MAX_ENTRY_AGE = 120_000;
 
 export interface Forecast {
-  via: "direct" | "proxy" | "route-stop" | "timetable";
+  via: "direct" | "proxy" | "route-stop" | "stop-eta" | "timetable";
   receivedAt: number;
   generatedAt?: number;
   entries: EtaEntry[];
@@ -118,8 +118,9 @@ export function validDataTime(entry: EtaEntry, now: number): boolean {
 // Each request has one alternate path. Do not multiply these attempts with
 // query-level retries when an operator is unavailable.
 async function busForecast(company: string, stop: string, route: string, path: string,
-                           direct: string, proxy: string, direction?: string): Promise<Forecast> {
-  async function read(base: string, via: "proxy" | "direct") {
+                           direct: string, proxy: string, direction?: string,
+                           check?: "direct" | "stop-eta"): Promise<Forecast> {
+  async function read(base: string, via: "proxy" | "direct" | "stop-eta") {
     const { data, ...info } = await feed<EtaEntry & { service_type?: number }>(base + path, via);
     const entries = data.filter(e => e.co === company && e.route === route &&
       (!e.stop || e.stop === stop) && (!direction || e.dir === direction) &&
@@ -130,15 +131,22 @@ async function busForecast(company: string, stop: string, route: string, path: s
     }
     return { ...info, entries };
   }
+  if (check) return read(direct, check);
   return read(proxy, "proxy").catch(() => read(direct, "direct"));
 }
 
-export function getCtbEta(company: string, stop: string, route: string, direction?: string) {
-  return busForecast(company, stop, route, `/eta/${company}/${stop}/${route}`, CTB_DIRECT, CTB_BASE, direction);
+export function getCtbEta(company: string, stop: string, route: string, direction?: string, directOnly = false) {
+  return busForecast(company, stop, route, `/eta/${company}/${stop}/${route}`, CTB_DIRECT, CTB_BASE, direction, directOnly ? "direct" : undefined);
 }
 
 export function getKmbEta(stop: string, route: string, direction: string) {
   return busForecast("KMB", stop, route, `/eta/${stop}/${route}/1`, KMB_DIRECT, KMB_BASE, direction);
+}
+
+// The all-routes stop feed is independent of the route-specific cache.
+// Apply exactly the same operator, direction and service filters to both.
+export function checkKmbStop(stop: string, route: string, direction: string) {
+  return busForecast("KMB", stop, route, `/stop-eta/${stop}`, KMB_DIRECT, KMB_BASE, direction, "stop-eta");
 }
 
 // Only share in-flight stop queries. A slow route-specific check cannot hold up

@@ -8,7 +8,8 @@ const CHECK_INTERVAL = 45_000;
 // A failed React Query fetch has no new snapshot. Remember its attempt
 // independently for the lifetime of this configured source.
 const failedChecks = new WeakMap<RouteSource, number>();
-const NEAR_MS = 180_000;
+export const FAST_MS = 10_000;
+export const NEAR_MS = 180_000;
 const HOLD_MS = 60_000;
 const AFTER_ETA_MS = 30_000;
 
@@ -18,6 +19,8 @@ export interface RouteSource {
   type: "bus" | "minibus";
   fetchFn: () => Promise<Forecast>;
   checkFn?: () => Promise<Forecast>;
+  directCheck?: boolean;
+  upstream?: { stop: string; fetchFn: () => Promise<Forecast> };
   local?: boolean;
 }
 export type RouteStatus = "ready" | "loading" | "unavailable" | "error" | "partial";
@@ -25,13 +28,15 @@ export type Row = EtaEntry & Pick<RouteSource, "displayRoute" | "type"> & {
   source: string;
   unconfirmed: boolean;
 };
-type Observation = { entry: EtaEntry; seenAt: number };
+type Observation = { entry: EtaEntry; seenAt: number; followers?: number[] };
 export interface Snapshot extends Forecast {
   held?: Observation;
   checkedAt?: number;
   check?: "used" | "empty" | "ignored" | "failed";
   checkReason?: "outage" | "missing" | "gap" | "scheduled";
   primaryFirst?: string | null;
+  disruption?: "disappeared" | "jump";
+  cancellation?: boolean;
 }
 export interface SourceQuery {
   data?: Snapshot;
@@ -41,13 +46,39 @@ export interface SourceQuery {
 
 const etaMs = (entry: EtaEntry) => Date.parse(entry.eta ?? "");
 const observedAt = (feed: Forecast) => Math.min(feed.receivedAt, feed.generatedAt ?? Infinity);
-const cancelled = (e: EtaEntry) => /取消|暫停服務|尾班車已過|服務已結束|cancelled|canceled|suspended|last bus has departed/i.test(
+const stopped = (e: EtaEntry) => /暫停服務|尾班車已過|服務已結束|suspended|last bus has departed|service ended/i.test(
   `${e.rmk_tc} ${e.rmk_en}`,
 );
+export const cancelled = (e: EtaEntry) => stopped(e) || /取消|cancelled|canceled/i.test(`${e.rmk_tc} ${e.rmk_en}`);
+const halted = (f: Forecast) => f.availability === "disabled" || f.entries.some(stopped);
+
+// A route-wide stop and a cancelled departure have different scope. There is
+// no stable vehicle ID. Never treat an ordinal as one, including after a gap.
+// Keep the provider's separate same-time slots intact. A veto only applies
+// across two different views, where ordinals are not comparable.
+function validControls(feed: Forecast): Forecast {
+  const entries = feed.entries.filter(e => !cancelled(e) || validDataTime(e, feed.receivedAt));
+  // Resolve contradictory duplicates only within this single response.
+  return { ...feed, entries: entries.filter(e => cancelled(e) || !entries.some(control =>
+    cancelled(control) && control.eta_seq === e.eta_seq && etaMs(control) === etaMs(e))) };
+}
+function applyVetoes(local: Forecast, remote: Forecast): Forecast {
+  const vetoes = remote.entries.filter(cancelled);
+  const entries = local.entries.filter(e => cancelled(e) || !vetoes.some(v =>
+    etaMs(v) === etaMs(e) && !remote.entries.some(other => !cancelled(other) &&
+      etaMs(other) === etaMs(e) && validDataTime(other, remote.receivedAt))));
+  return { ...local, entries: [...entries, ...vetoes] };
+}
+function cancelsOld(feed: Forecast, entry: EtaEntry) {
+  return feed.entries.some(e => cancelled(e) &&
+    (!Number.isFinite(etaMs(e)) || Math.abs(etaMs(e) - etaMs(entry)) <= 10_000));
+}
+
 export const scheduled = (e: EtaEntry) =>
   e.co !== "SHUTTLE" && /原定班次|未開出|預定班次|scheduled/i.test(`${e.rmk_tc} ${e.rmk_en}`);
 
 function normalize(feed: Forecast): Forecast {
+  if (halted(feed)) return { ...feed, entries: [], availability: "disabled" };
   const seen = new Set<string>();
   const entries = feed.entries.filter(e => {
     if (cancelled(e) || !Number.isFinite(etaMs(e)) || !validDataTime(e, feed.receivedAt)) return false;
@@ -71,91 +102,140 @@ function eligible(observation: Observation, now: number) {
 function nearObservation(previous: Snapshot, now: number): Observation | undefined {
   if (previous.held && eligible(previous.held, now)) return previous.held;
   const seenAt = observedAt(previous);
-  const first = previous.entries.find(e => etaMs(e) >= now && validDataTime(e, now));
-  if (first && eligible({ entry: first, seenAt }, now)) return { entry: first, seenAt };
-  // A bus due between polls can still be at the stop. Never resurrect an
-  // expired slot that was already past when we first received it.
-  const elapsed = previous.entries.find(e => etaMs(e) >= previous.receivedAt && etaMs(e) < now &&
+  const first = previous.entries.find(e => etaMs(e) >= previous.receivedAt && !scheduled(e) &&
     eligible({ entry: e, seenAt }, now));
-  return elapsed ? { entry: elapsed, seenAt } : undefined;
+  if (!first) return undefined;
+  const followers = previous.entries.filter(e => etaMs(e) - etaMs(first) >= 20_000 &&
+    etaMs(e) - etaMs(first) <= 100_000 && validDataTime(e, now)).map(etaMs).slice(0, 5);
+  return { entry: first, seenAt, followers };
 }
 
-// eta_seq describes order, never identity. Only retain a near-term observation
-// when it disappears or jumps to a distinctly later departure.
+// A small change in one ETA could be traffic. For close services, require
+// the replacement to align with a previously observed *different* time.
+// Remember that time through repeat polls without renewing the held ETA.
+function lostSlot(previous: Snapshot, old: EtaEntry, replacement?: EtaEntry) {
+  if (!replacement) return true;
+  const delta = etaMs(replacement) - etaMs(old);
+  if (delta > 90_000) return true;
+  const followers = previous.held?.entry === old && previous.held.followers
+    ? previous.held.followers : previous.entries.map(etaMs);
+  return delta >= 20_000 && followers.some(time =>
+    time - etaMs(old) >= 20_000 && Math.abs(time - etaMs(replacement)) <= 10_000);
+}
+
 function missingFirst(previous: Snapshot | undefined, next: Forecast, now: number) {
-  if (!previous || next.availability === "disabled" || next.entries.some(cancelled)) return;
+  if (!previous || halted(next)) return;
   const old = nearObservation(previous, now);
-  if (!old) return;
+  if (!old || cancelsOld(next, old.entry)) return;
   const replacement = normalize(next).entries.find(e => etaMs(e) >= now);
-  if (!replacement || etaMs(replacement) - etaMs(old.entry) > 90_000) return old;
+  if (lostSlot(previous, old.entry, replacement)) return old;
+  return undefined;
+}
+
+function disruption(previous: Snapshot | undefined, raw: Forecast, feed: Forecast, now: number) {
+  if (!previous || halted(raw) || now - previous.receivedAt >= STALE_MS) return;
+  const front = nearObservation(previous, now)?.entry ??
+    previous.entries.find(e => etaMs(e) >= now && validDataTime(e, now) && !scheduled(e));
+  if (!front || cancelsOld(raw, front)) return;
+  const first = feed.entries.find(e => etaMs(e) >= now && !scheduled(e));
+  if (!first || (lostSlot(previous, front, first) &&
+      previous.entries.some(e => e !== front && Math.abs(etaMs(first) - etaMs(e)) <= 10_000))) return "disappeared" as const;
+  if (first && Math.abs(etaMs(first) - etaMs(front)) > 90_000) return "jump" as const;
   return undefined;
 }
 
 function checkReason(raw: Forecast, feed: Forecast, previous: Snapshot | undefined, now: number) {
-  if (raw.availability === "disabled" || raw.entries.some(cancelled)) return;
-  const future = feed.entries.filter(e => etaMs(e) >= now);
-  const last = previous?.entries.find(e => etaMs(e) >= now && validDataTime(e, now));
-  // A lost first slot warrants checking even when too distant to retain.
-  if (missingFirst(previous, raw, now) || (previous && last && future.length &&
-      now - previous.receivedAt < STALE_MS && etaMs(future[0]) - etaMs(last) > 90_000)) return "gap";
-  if (!future.length) return "missing";
-  if (future.every(scheduled)) return "scheduled";
+  if (halted(raw)) return;
+  const first = feed.entries.find(e => etaMs(e) >= now);
+  if (missingFirst(previous, raw, now) || disruption(previous, raw, feed, now)) return "gap";
+  if (!first) return raw.entries.some(cancelled) ? undefined : "missing";
+  if (scheduled(first)) return "scheduled";
   return undefined;
+}
+
+function canCompare(primary: Forecast | undefined, alt: Forecast) {
+  return primary?.generatedAt == null || alt.generatedAt == null || alt.generatedAt >= primary.generatedAt;
+}
+
+function preferAlternative(entries: EtaEntry[], other: EtaEntry) {
+  const first = entries[0];
+  if (!first) return true;
+  const live = entries.find(e => !scheduled(e));
+  if (live && (scheduled(other) || etaMs(live) < etaMs(other))) return false;
+  const t1 = Date.parse(first.data_timestamp), t2 = Date.parse(other.data_timestamp);
+  if (Number.isFinite(t1) && Number.isFinite(t2) && t2 < t1) return false;
+  if (scheduled(first) !== scheduled(other)) return !scheduled(other);
+  return etaMs(other) < etaMs(first);
+}
+
+export function cadence(data: Snapshot | undefined, now: number, failed = false) {
+  if (failed || !data || data.via === "timetable" || now - data.receivedAt >= STALE_MS ||
+      now - observedAt(data) >= MAX_FEED_AGE || data.check === "failed") return REFRESH_MS;
+  const near = data.entries.some(e => !scheduled(e) && validDataTime(e, now) &&
+    etaMs(e) >= now && etaMs(e) - now <= NEAR_MS);
+  return near || (data.held && eligible(data.held, now)) ? FAST_MS : REFRESH_MS;
 }
 
 // Choose one complete, matching, fresh response. Never union both views of
 // the same GMB feed or infer an extra service from ETA order alone.
 export async function poll(source: RouteSource, previous?: Snapshot): Promise<Snapshot> {
   if (source.local) return source.fetchFn();
+  const startedAt = Date.now();
   let primary: Forecast | undefined;
   try {
-    primary = await source.fetchFn();
+    primary = validControls(await source.fetchFn());
   } catch (error) {
-    if (!source.checkFn) throw error;
+    if (!source.checkFn || source.directCheck) throw error;
   }
 
   const now = Date.now();
   const feed = primary && normalize(primary);
-  const reason = !source.checkFn ? undefined
+  const reason = !source.checkFn || (source.directCheck && primary?.via === "direct") ? undefined
     : primary && feed ? checkReason(primary, feed, previous, now) : "outage";
   let selected = primary;
   let checkedAt = previous?.checkedAt;
   let check: Snapshot["check"];
   // When the alternate view supplied a missing prediction, keep checking it
   // on subsequent normal polls until the stop feed catches up.
-  const recovered = previous?.via === "route-stop"
+  const recovered = previous?.check === "used"
     ? previous.entries.find(e => etaMs(e) >= now && !scheduled(e)) : undefined;
+  const interval = cadence(previous, now);
   const failedAt = failedChecks.get(source);
   const coolingDown = failedAt != null && now >= failedAt && now - failedAt < CHECK_INTERVAL;
-  const sinceCheck = checkedAt == null ? Infinity : now - checkedAt;
+  // Compare request starts, not response times. A faster second response
+  // should not skip the next timed check or extend a recovered ETA.
+  const sinceCheck = checkedAt == null ? Infinity : startedAt - checkedAt;
   // A second Sync within this polling interval must not replace a recent
   // recovery with the same incomplete stop view, or renew the observation.
   const current = feed?.entries.find(e => etaMs(e) >= now);
-  if (primary && previous && reason && recovered && sinceCheck >= 0 && sinceCheck < REFRESH_MS &&
-      now - previous.receivedAt < REFRESH_MS && (!current || etaMs(current) > etaMs(recovered))) {
+  if (primary && previous && reason && recovered && sinceCheck >= 0 && sinceCheck < interval - 100 && !primary.entries.some(cancelled) &&
+      now - previous.receivedAt < REFRESH_MS && (!current || scheduled(current) || etaMs(current) > etaMs(recovered))) {
     return previous;
   }
 
-  const due = sinceCheck < 0 || sinceCheck >= (recovered ? REFRESH_MS : CHECK_INTERVAL);
+  const due = sinceCheck < 0 || sinceCheck >= (recovered ? interval - 100 : CHECK_INTERVAL);
   const newGap = reason === "gap" && !previous?.held && previous?.checkReason !== "gap";
   if (source.checkFn && reason && !coolingDown && (due || newGap)) {
-    checkedAt = now;
+    checkedAt = startedAt;
     try {
-      const raw = await source.checkFn();
-      const alt = normalize(raw);
+      const raw = validControls(await source.checkFn());
+      const at = Date.now();
       failedChecks.delete(source);
-      const first = current;
-      const other = alt.entries.find(e => etaMs(e) >= now);
-      const older = primary?.generatedAt != null && alt.generatedAt != null &&
-        alt.generatedAt < primary.generatedAt;
-      if (!older && (alt.availability === "disabled" || raw.entries.some(cancelled) ||
-          (other && (!first || etaMs(other) < etaMs(first) ||
-            (scheduled(first) && !scheduled(other) && etaMs(other) === etaMs(first)))))) {
-        selected = raw;
-        check = "used";
+      if (!canCompare(primary, raw)) {
+        check = "ignored";
       } else {
-        check = other || older ? "ignored" : "empty";
-        if (!primary && alt.availability !== "missing") selected = raw;
+        // Carry only explicit vetoes between responses. Do not merge ETAs.
+        const alt = primary ? applyVetoes(raw, primary) : raw;
+        const base = primary && applyVetoes(primary, raw);
+        const candidates = base ? normalize(base).entries.filter(e => etaMs(e) >= at) : [];
+        const other = normalize(alt).entries.find(e => etaMs(e) >= at);
+        if (halted(alt) || (other && preferAlternative(candidates, other))) {
+          selected = alt;
+          check = "used";
+        } else {
+          check = other ? "ignored" : "empty";
+          selected = base ?? (alt.availability !== "missing" ? alt : undefined);
+        }
       }
     } catch {
       failedChecks.set(source, now);
@@ -173,7 +253,9 @@ export async function poll(source: RouteSource, previous?: Snapshot): Promise<Sn
   }
   return {
     ...normalize(selected),
-    checkedAt, check, checkReason: reason, primaryFirst: feed?.entries[0]?.eta,
+    disruption: primary && feed ? disruption(previous, primary, feed, now) : undefined,
+    cancellation: selected.entries.some(cancelled) || halted(selected),
+    checkedAt, check, checkReason: reason, primaryFirst: current?.eta ?? null,
     held: missingFirst(previous, selected, Date.now()),
   };
 }

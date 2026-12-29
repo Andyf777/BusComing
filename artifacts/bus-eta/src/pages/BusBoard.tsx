@@ -3,8 +3,10 @@ import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { SHUTTLE_TIMETABLE } from "@/lib/shuttle";
 import { STATIONS, type Station } from "@/lib/stations";
 import { getStopDetail } from "@/lib/ctb-api";
-import { boardView, poll, REFRESH_MS, scheduled, type RouteSource, type RouteStatus, type Row, type Snapshot } from "@/lib/eta-board";
+import { boardView, scheduled, type RouteSource, type RouteStatus, type Row, type Snapshot } from "@/lib/eta-board";
 import { readReports, recentSamples } from "@/lib/eta-log";
+import { Monitor, upstreamTracker } from "@/lib/monitor";
+import { diagnostics, RESET_KEY } from "@/lib/diagnostics";
 import { EtaReport } from "./EtaReport";
 import { formatEta, formatTime, minutesUntil } from "@/lib/utils";
 
@@ -20,14 +22,14 @@ function useStopDetail(station: Station) {
   })[0];
 }
 
-function useAllEtas(station: Station) {
+function useAllEtas(station: Station, monitor: Monitor) {
   const client = useQueryClient();
   return useQueries({
     queries: station.routes.map((src) => {
       const queryKey = ["eta", station.id, src.key];
       return {
         queryKey,
-        queryFn: () => poll(src, client.getQueryData<Snapshot>(queryKey)),
+        queryFn: () => monitor.query(station.id, src, client.getQueryData<Snapshot>(queryKey)),
         refetchOnReconnect: "always" as const,
         staleTime: 10_000,
         networkMode: src.local ? "always" as const : "online" as const,
@@ -224,7 +226,17 @@ function SyncButton({
 // ─── Main board ──────────────────────────────────────────────────────────────
 
 export default function BusBoard() {
-  React.useEffect(() => { readReports(Date.now()); }, []);
+  React.useEffect(() => {
+    readReports(Date.now());
+    const reset = (event: StorageEvent) => {
+      if (event.key !== RESET_KEY && event.key !== null) return;
+      diagnostics.token();
+      recentSamples.clear();
+      upstreamTracker.clear();
+    };
+    window.addEventListener("storage", reset);
+    return () => window.removeEventListener("storage", reset);
+  }, []);
   const [selectedId, setSelectedId] = React.useState(STATIONS[0].id);
   const station = STATIONS.find((item) => item.id === selectedId)!;
 
@@ -265,7 +277,8 @@ export default function BusBoard() {
 
 function StationBoard({ station }: { station: Station }) {
   const stopQuery = useStopDetail(station);
-  const etaQueries = useAllEtas(station);
+  const [monitor] = React.useState(() => new Monitor());
+  const etaQueries = useAllEtas(station, monitor);
 
   const stopName = stopQuery.data?.name_tc ?? stopQuery.data?.name_en ?? station.name;
   const isFetching = etaQueries.some(q => q.isFetching);
@@ -282,19 +295,32 @@ function StationBoard({ station }: { station: Station }) {
   }, [client, station.id]);
 
   React.useEffect(() => {
-    const timer = setInterval(tick, 1000);
-    // Keep the station on one clock so a slow cross-check doesn't drift
-    // away from the shared minibus stop request on every later poll.
-    const refresh = setInterval(() => {
-      if (document.visibilityState === "visible") refetchAll();
-    }, REFRESH_MS);
-    const disconnected = () => setOffline(true);
+    monitor.active = true;
+    const flush = () => { diagnostics.read(Date.now()); };
+    const timer = setInterval(() => {
+      tick();
+      const keys = monitor.clock.due(station.routes, key => {
+        const state = client.getQueryState<Snapshot>(["eta", station.id, key]);
+        return { data: state?.data, failed: state?.status === "error" };
+      }, Date.now(), document.visibilityState === "visible", navigator.onLine);
+      if (keys.size) void client.refetchQueries({
+        queryKey: ["eta", station.id], type: "active",
+        predicate: query => keys.has(String(query.queryKey[2])),
+      }, { cancelRefetch: false });
+    }, 1000);
+    const disconnected = () => {
+      setOffline(true);
+      for (const source of station.routes) {
+        if (!source.local) diagnostics.offline(station.id, source, Date.now());
+      }
+    };
     const connected = () => setOffline(false);
     const resume = () => {
-      if (document.visibilityState !== "visible") return;
+      if (document.visibilityState !== "visible") { flush(); return; }
       tick();
       refetchAll();
     };
+    window.addEventListener("pagehide", flush);
     window.addEventListener("offline", disconnected);
     window.addEventListener("online", connected);
     document.addEventListener("visibilitychange", resume);
@@ -302,14 +328,16 @@ function StationBoard({ station }: { station: Station }) {
     window.addEventListener("focus", resume);
     return () => {
       clearInterval(timer);
-      clearInterval(refresh);
+      monitor.active = false;
+      flush();
+      window.removeEventListener("pagehide", flush);
       window.removeEventListener("offline", disconnected);
       window.removeEventListener("online", connected);
       document.removeEventListener("visibilitychange", resume);
       window.removeEventListener("pageshow", resume);
       window.removeEventListener("focus", resume);
     };
-  }, [refetchAll]);
+  }, [refetchAll, client, monitor, station]);
 
   const now = Date.now();
   const board = boardView(station.routes, etaQueries.map((q, i) => ({
@@ -318,7 +346,7 @@ function StationBoard({ station }: { station: Station }) {
     isError: q.isError || q.isPaused || (offline && !station.routes[i].local),
   })), now);
   React.useEffect(() => {
-    board.views.forEach(view => recentSamples.record(view, now));
+    if (document.visibilityState === "visible") board.views.forEach(view => recentSamples.record(view, now));
   }, [board.views, now]);
 
   const { rows: allEntries, lastUpdatedAt, routeStatus, partial } = board;

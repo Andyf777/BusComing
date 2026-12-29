@@ -36,3 +36,25 @@ test("Pages ignores unsupported paths and limits upstream failure details", asyn
   assert.equal(response.status, 502);
   assert.deepEqual(await response.json(), { error: "Transport data unavailable" });
 });
+
+test("Pages bounds public GMB fetches and never caches errors or passes non-JSON through", async t => {
+  let attempt = 0;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    assert.equal(init.redirect, "error");
+    assert.match(new Headers(init.headers).get("User-Agent")!, /^BusComing\//);
+    assert.ok(init.signal);
+    if (++attempt === 1) return new Response("unshared upstream message", { status: 403 });
+    if (attempt === 2) return Response.json({ data: {} });
+    if (attempt === 3) return new Response("<html>error</html>");
+    return Response.json({ data: [{ route_id: 2004598, enabled: true, eta: [] }] });
+  });
+  for (const reason of ["403", "invalid", "network"]) {
+    const res = await get("gmb/eta/stop/20002043");
+    assert.equal(res.status, 502);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.equal(res.headers.get("x-eta-upstream"), reason);
+    assert.deepEqual(await res.json(), { error: "Transport data unavailable" });
+  }
+  assert.equal((await get("gmb/eta/stop/20002043")).status, 200);
+  assert.equal((await get("gmb/eta/stop/20002043?target=bad")).status, 404);
+});

@@ -16,13 +16,28 @@ export async function onRequestGet(context: { params: { path?: string | string[]
     return Response.json({ error: "Unknown API endpoint" }, { status: 404 });
   }
   const upstreamPath = path.replace(/^(ctb|kmb|gmb)\//, "");
+  const gmb = path.startsWith("gmb/");
+  // Only publish a coarse failure category, never the upstream error body.
+  const unavailable = (reason: string) => Response.json({ error: "Transport data unavailable" }, {
+    status: 502, headers: { "cache-control": "no-store", "x-eta-upstream": reason },
+  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5500);
   try {
     const response = await fetch(match.upstream + upstreamPath, {
-      headers: { Accept: "application/json" },
-      cf: { cacheTtl: 10, cacheEverything: true },
+      redirect: "error",
+      signal: controller.signal,
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "BusComing/1.4 (+https://buscoming.pages.dev/)",
+      },
+      // Never cache a failed subrequest or serve a cached error to all routes.
+      cf: { cacheTtlByStatus: { "200": 10, "201-599": -1 }, cacheEverything: true },
     } as RequestInit);
-    if (!response.ok) return Response.json({ error: "Transport data unavailable" }, { status: 502 });
-    return new Response(response.body, {
+    if (response.status !== 200) return unavailable(String(response.status));
+    const body = await response.json() as { data?: unknown };
+    if (body?.data == null || (gmb && !Array.isArray(body.data))) return unavailable("invalid");
+    return new Response(JSON.stringify(body), {
       status: response.status,
       headers: {
         "content-type": "application/json; charset=utf-8",
@@ -31,6 +46,8 @@ export async function onRequestGet(context: { params: { path?: string | string[]
       },
     });
   } catch {
-    return Response.json({ error: "Transport data unavailable" }, { status: 502 });
+    return unavailable(controller.signal.aborted ? "timeout" : "network");
+  } finally {
+    clearTimeout(timer);
   }
 }

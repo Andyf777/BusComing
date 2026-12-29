@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Diagnostics, DIAGNOSTIC_KEY, RESET_KEY, period, summarize } from "./diagnostics.ts";
+import { Diagnostics, diagnostics, DIAGNOSTIC_KEY, RESET_KEY, period, summarize } from "./diagnostics.ts";
 import { STATIONS } from "./stations.ts";
 import { sample, type Report } from "./eta-log.ts";
 import { sourceView, type Snapshot } from "./eta-board.ts";
@@ -128,4 +128,32 @@ test("a second tab cannot republish pre-clear events or polls", t=>{
   b.poll("siu-lam",source,now+4000,forecast(10));
   b.read(now+5000);
   assert.equal(a.read(now+6000).buckets[0].polls,1);
+});
+
+test("rapid manual sync reusing a recovered 140M ETA does not inflate the valid response rate", async t=>{
+  setup(t);
+  t.mock.timers.enable({apis:["Date"],now});
+  diagnostics.clear();
+  const monitor=new Monitor();
+  let checks=0;
+  const src={...STATIONS[1].routes[1], upstream:undefined,
+    fetchFn:async():Promise<Snapshot>=>({via:"direct",receivedAt:Date.now(),entries:[],availability:"missing"}),
+    checkFn:async():Promise<Snapshot>=>{
+      checks++;
+      return {...forecast(90),receivedAt:Date.now(),via:"route-stop"};
+    },
+  };
+  const first=await monitor.query("siu-lam",src);
+  for(const dt of [1500,1500]){
+    t.mock.timers.tick(dt);
+    assert.equal(await monitor.query("siu-lam",src,first),first);
+  }
+  assert.equal(checks,1);
+  const before=summarize(diagnostics.read(Date.now()),[],"siu-lam","140M");
+  assert.deepEqual([before.success,before.polls],[1,1]);
+  t.mock.timers.tick(7000);
+  await monitor.query("siu-lam",src,first);
+  assert.equal(checks,2);
+  const after=summarize(diagnostics.read(Date.now()),[],"siu-lam","140M");
+  assert.deepEqual([after.success,after.polls],[2,2]);
 });

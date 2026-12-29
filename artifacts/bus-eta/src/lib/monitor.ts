@@ -26,9 +26,10 @@ export class Monitor {
       if (active()) diagnostics.poll(station, source, Date.now());
       throw error;
     }
-    if (!source.local && active()) {
-      diagnostics.poll(station, source, Date.now(), result, result === previous);
-      if (result === previous) return result;
+    // A rapid Sync can reuse the exact prior snapshot without refreshing it.
+    // Exclude that shortcut from both sides of the response-rate fraction.
+    if (!source.local && active() && result !== previous) {
+      diagnostics.poll(station, source, Date.now(), result);
       void upstreamTracker.check(source, result, active,
         event => diagnostics.neighbour(station, source, event));
     }

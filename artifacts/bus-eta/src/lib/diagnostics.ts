@@ -107,7 +107,7 @@ export class Diagnostics {
     this.pending.events = [...this.pending.events, incident].slice(-LIMIT);
   }
 
-  poll(station: string, source: RouteSource, at: number, result?: Snapshot, reused = false) {
+  poll(station: string, source: RouteSource, at: number, result?: Snapshot) {
     if (source.local) return;
     this.sync();
     const route = source.displayRoute;
@@ -116,7 +116,6 @@ export class Diagnostics {
     const available = !!result && result.availability !== "missing";
     mergeBucket(this.pending, { station, route, at: Math.floor(at / HOUR) * HOUR,
       polls: 1, success: +available, empty: +(available && !first), upstreamChecks: 0 });
-    if (reused) { this.maybeFlush(at); return; }
     const kind = !available || result?.checkReason === "outage" ? "outage" : result?.disruption;
     const event = { station, route, source: source.key, at, before: this.previous.get(id), after: result?.primaryFirst === undefined ? first : result.primaryFirst };
     if (kind && kind !== this.lastKind.get(id)) this.add({ ...event, kind });

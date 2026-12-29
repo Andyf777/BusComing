@@ -40,7 +40,7 @@ test("Pages ignores unsupported paths and limits upstream failure details", asyn
 test("Pages bounds public GMB fetches and never caches errors or passes non-JSON through", async t => {
   let attempt = 0;
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
-    assert.equal(init.redirect, "error");
+    assert.equal(init.redirect, "manual");
     assert.match(new Headers(init.headers).get("User-Agent")!, /^BusComing\//);
     assert.ok(init.signal);
     if (++attempt === 1) return new Response("unshared upstream message", { status: 403 });
@@ -57,4 +57,16 @@ test("Pages bounds public GMB fetches and never caches errors or passes non-JSON
   }
   assert.equal((await get("gmb/eta/stop/20002043")).status, 200);
   assert.equal((await get("gmb/eta/stop/20002043?target=bad")).status, 404);
+});
+
+test("Pages rejects redirects at the original fixed origin", async t => {
+  const f = t.mock.method(globalThis, "fetch", async (_url, init) => {
+    assert.equal(init.redirect, "manual");
+    return Response.redirect("https://example.test/unexpected", 302);
+  });
+  const response = await get("gmb/eta/stop/20002043");
+  assert.equal(response.status, 502);
+  assert.equal(response.headers.get("location"), null);
+  assert.equal(response.headers.get("x-eta-upstream"), "302");
+  assert.equal(f.mock.callCount(), 1);
 });

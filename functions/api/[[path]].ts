@@ -25,7 +25,7 @@ export async function onRequestGet(context: { params: { path?: string | string[]
   const timer = setTimeout(() => controller.abort(), 5500);
   try {
     const response = await fetch(match.upstream + upstreamPath, {
-      redirect: "error",
+      redirect: "manual",
       signal: controller.signal,
       headers: {
         Accept: "application/json",

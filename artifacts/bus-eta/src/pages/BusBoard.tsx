@@ -29,7 +29,10 @@ function useAllEtas(station: Station, monitor: Monitor) {
       const queryKey = ["eta", station.id, src.key];
       return {
         queryKey,
-        queryFn: () => monitor.query(station.id, src, client.getQueryData<Snapshot>(queryKey)),
+        queryFn: () => monitor.query(station.id, src, client.getQueryData<Snapshot>(queryKey), {
+          publish: data => client.setQueryData(queryKey, data),
+          refetch: () => { void client.refetchQueries({ queryKey, exact: true, type: "active" }, { cancelRefetch: false }); },
+        }),
         refetchOnReconnect: "always" as const,
         staleTime: 10_000,
         networkMode: src.local ? "always" as const : "online" as const,
@@ -296,7 +299,7 @@ function StationBoard({ station }: { station: Station }) {
 
   React.useEffect(() => {
     monitor.active = true;
-    const flush = () => { diagnostics.read(Date.now()); };
+    const flush = () => { recentSamples.pause(); diagnostics.read(Date.now()); };
     const timer = setInterval(() => {
       tick();
       const keys = monitor.clock.due(station.routes, key => {

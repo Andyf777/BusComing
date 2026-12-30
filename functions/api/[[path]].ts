@@ -1,6 +1,8 @@
 // Cloudflare Pages Function: same-origin bus ETA API proxy.
 // Restrict routes to known public transport endpoints; never proxy arbitrary URLs.
 const patterns = [
+  // Only the configured route/stop pairs. Never forward arbitrary parameters.
+  { re: /^gmb\/eta\/route-stop\/(?:(?:2006706|2006476|2006508|2000997|2003045|2000999|2003050|2006738)\/20000018|2004598\/20002043)$/, upstream: "https://data.etagmb.gov.hk/" },
   { re: /^ctb\/route-stop\/(CTB|NWFB)\/[A-Za-z0-9]+\/(inbound|outbound)$/i, upstream: "https://rt.data.gov.hk/v2/transport/citybus/" },
   { re: /^ctb\/stop\/[A-Za-z0-9]+$/, upstream: "https://rt.data.gov.hk/v2/transport/citybus/" },
   { re: /^ctb\/eta\/(CTB|NWFB)\/[A-Za-z0-9]+\/[A-Za-z0-9]+$/i, upstream: "https://rt.data.gov.hk/v2/transport/citybus/" },
@@ -11,6 +13,7 @@ const patterns = [
 export async function onRequestGet(context: { params: { path?: string | string[] }; request: Request }): Promise<Response> {
   const segments = context.params.path;
   const path = Array.isArray(segments) ? segments.join("/") : (segments ?? "");
+  if (/[^A-Za-z0-9/-]/.test(path)) return Response.json({ error: "Unknown API endpoint" }, { status: 404 });
   const match = patterns.find((item) => item.re.test(path));
   if (!match) {
     return Response.json({ error: "Unknown API endpoint" }, { status: 404 });
@@ -29,7 +32,7 @@ export async function onRequestGet(context: { params: { path?: string | string[]
       signal: controller.signal,
       headers: {
         Accept: "application/json",
-        "User-Agent": "BusComing/1.4 (+https://buscoming.pages.dev/)",
+        "User-Agent": "BusComing/1.5 (+https://buscoming.pages.dev/)",
       },
       // Never cache a failed subrequest or serve a cached error to all routes.
       cf: { cacheTtlByStatus: { "200": 10, "201-599": -1 }, cacheEverything: true },

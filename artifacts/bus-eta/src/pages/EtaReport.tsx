@@ -1,6 +1,7 @@
 import React from "react";
 import { clearReports, readReports, recentSamples, saveReport, type ObservationType } from "@/lib/eta-log";
 import { diagnostics, eventLabel, periods, RESET_KEY, summarize } from "@/lib/diagnostics";
+import { arrivalAnalysis, VERSION } from "@/lib/arrival-analysis";
 import { upstreamTracker } from "@/lib/monitor";
 import type { Station } from "@/lib/stations";
 
@@ -47,7 +48,7 @@ export function EtaReport({ station, route, close }: {
     const at = Date.now();
     const keys = station.routes.filter(s => s.displayRoute === route).map(s => s.key);
     const samples = recentSamples.capture(keys, at);
-    const ok = saveReport({ station: station.id, route, at, observation, samples });
+    const ok = saveReport({ version: VERSION, station: station.id, route, at, observation, samples });
     setSaved(ok);
     setConfirmClear(false);
     setMessage(ok ? "已儲存在此裝置" : "無法儲存，請檢查瀏覽器儲存空間");
@@ -58,12 +59,12 @@ export function EtaReport({ station, route, close }: {
     const now = Date.now();
     const log = diagnostics.read(now);
     const observed = readReports(now);
-    const blob = new Blob([JSON.stringify({ version: "1.4.1", exportedAt: now,
-      reports: observed, diagnostics: log }, null, 2)], { type: "application/json" });
+    const blob = new Blob([JSON.stringify({ version: VERSION, exportedAt: now,
+      reports: observed, diagnostics: log, arrivalAnalysis: arrivalAnalysis(observed) }, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = "BusComing-v1.4.1.json";
+    link.download = `BusComing-v${VERSION}.json`;
     link.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }

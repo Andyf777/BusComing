@@ -70,3 +70,21 @@ test("Pages rejects redirects at the original fixed origin", async t => {
   assert.equal(response.headers.get("x-eta-upstream"), "302");
   assert.equal(f.mock.callCount(), 1);
 });
+
+test("Pages allows only the nine configured minibus route/stop combinations for fallback", async t => {
+  const urls: string[] = [];
+  t.mock.method(globalThis,"fetch",async(url:string)=>{
+    urls.push(url);
+    return Response.json({ data:[] });
+  });
+  for (const pair of ["2006508/20002043","2004598/20000018","2006508/20000018/extra",
+    "2006508/20000018?x=1","2006508/20000018\n","0000000/20000018"]) {
+    assert.equal((await get("gmb/eta/route-stop/"+pair)).status,404);
+  }
+  assert.equal(urls.length,0);
+  for(const id of [2006706,2006476,2006508,2000997,2003045,2000999,2003050,2006738,2004598]) {
+    const path="eta/route-stop/"+id+"/"+(id===2004598?20002043:20000018);
+    assert.equal((await get("gmb/"+path)).status,200);
+    assert.equal(urls.at(-1),"https://data.etagmb.gov.hk/"+path);
+  }
+});

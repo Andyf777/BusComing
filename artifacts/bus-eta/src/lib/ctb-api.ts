@@ -1,3 +1,5 @@
+import { GmbClock } from "./gmb-clock.ts";
+const gmbClock = new GmbClock();
 const CTB_BASE = "/api/ctb";
 const KMB_BASE = "/api/kmb";
 const GMB_BASE = "/api/gmb";
@@ -45,7 +47,8 @@ export const MAX_FEED_AGE = 90_000;
 export const MAX_ENTRY_AGE = 120_000;
 
 export interface Forecast {
-  via: "direct" | "proxy" | "route-stop" | "stop-eta" | "timetable";
+  via: "direct" | "proxy" | "route-stop" | "stop-eta" | "route-proxy" | "timetable";
+  clock?: ReturnType<GmbClock["measure"]>;
   receivedAt: number;
   generatedAt?: number;
   entries: EtaEntry[];
@@ -77,12 +80,13 @@ interface GmbRouteEta {
 
 type ResponseData<T> = { data: T; generated_timestamp?: string };
 
-async function request<T>(url: string): Promise<ResponseData<T>> {
+async function request<T>(url: string, onDate?: (date: number) => void, timeout = REQUEST_MS): Promise<ResponseData<T>> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_MS);
+  const timer = setTimeout(() => controller.abort(), timeout);
   try {
     const response = await fetch(url, { signal: controller.signal, cache: "no-store" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    onDate?.(Date.parse(response.headers.get("date") ?? ""));
     const body = await response.json();
     if (body?.data == null) throw new Error("Invalid response");
     return body;
@@ -91,8 +95,10 @@ async function request<T>(url: string): Promise<ResponseData<T>> {
   }
 }
 
-async function feed<T>(url: string, via: Forecast["via"]) {
-  const { data, generated_timestamp } = await request<T[]>(url);
+async function feed<T>(url: string, via: Forecast["via"], timeout = REQUEST_MS) {
+  const start = Date.now();
+  let serverTime: number | undefined;
+  const { data, generated_timestamp } = await request<T[]>(url, date => { serverTime = date; }, timeout);
   if (!Array.isArray(data)) throw new Error("Invalid ETA list");
   const receivedAt = Date.now();
   const generatedAt = generated_timestamp == null ? undefined : Date.parse(generated_timestamp);
@@ -100,7 +106,9 @@ async function feed<T>(url: string, via: Forecast["via"]) {
       receivedAt - generatedAt >= MAX_FEED_AGE || generatedAt > receivedAt + 60_000)) {
     throw new Error("Invalid or stale feed time");
   }
-  return { data, receivedAt, generatedAt, via };
+  const clock = via === "direct" && url.startsWith(GMB_DIRECT_BASE + "/eta/stop/")
+    ? gmbClock.measure(start, receivedAt, generatedAt, serverTime) : undefined;
+  return { data, receivedAt, generatedAt, via, clock };
 }
 
 export async function getRouteStops(company: string, route: string, dir: "inbound" | "outbound") {
@@ -172,8 +180,15 @@ export async function getGmbForecast(
   checkRoute = false,
 ): Promise<Forecast> {
   const { stopId, routeId, destTc, destEn, routeSeq, stopSeq } = target;
+  const path = `/eta/route-stop/${routeId}/${stopId}`;
+  const deadline = Date.now() + REQUEST_MS;
   const { data, ...info } = checkRoute
-    ? await feed<GmbRouteEta>(`${GMB_DIRECT_BASE}/eta/route-stop/${routeId}/${stopId}`, "route-stop")
+    ? await feed<GmbRouteEta>(GMB_DIRECT_BASE + path, "route-stop", 3500)
+      .catch(error => {
+        const left = Math.min(REQUEST_MS, deadline - Date.now());
+        if (left <= 0) throw error;
+        return feed<GmbRouteEta>(GMB_BASE + path, "route-proxy", left);
+      })
     : await getGmbStop(stopId);
   const matches = data.filter(r =>
     (r.route_id === routeId || (checkRoute && r.route_id == null)) &&

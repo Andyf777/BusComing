@@ -32,6 +32,7 @@ export interface EtaEntry {
   dest_en: string;
   eta_seq: number;
   eta: string | null;
+  diff?: number; // GMB minutes as reported, independent of the device clock
   rmk_tc: string;
   rmk_en: string;
   data_timestamp: string;
@@ -67,6 +68,7 @@ interface GmbRouteEta {
   enabled: boolean;
   eta?: {
     eta_seq: number;
+    diff?: number;
     timestamp: string;
     remarks_tc: string | null;
     remarks_en: string | null;
@@ -187,6 +189,7 @@ export async function getGmbForecast(
       co: "GMB", route: String(routeId), dir: String(r.route_seq),
       seq: r.stop_seq, stop: String(stopId),
       eta_seq: item.eta_seq, eta: item.timestamp || null,
+      diff: Number.isFinite(item.diff) ? item.diff : undefined,
       dest_tc: destTc, dest_en: destEn,
       rmk_tc: item.remarks_tc ?? "", rmk_en: item.remarks_en ?? "",
       // Response time is recorded separately in generatedAt. No fix time is supplied.

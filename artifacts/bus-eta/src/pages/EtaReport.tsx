@@ -58,12 +58,12 @@ export function EtaReport({ station, route, close }: {
     const now = Date.now();
     const log = diagnostics.read(now);
     const observed = readReports(now);
-    const blob = new Blob([JSON.stringify({ version: "1.4", exportedAt: now,
+    const blob = new Blob([JSON.stringify({ version: "1.4.1", exportedAt: now,
       reports: observed, diagnostics: log }, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = "BusComing-v1.4.json";
+    link.download = "BusComing-v1.4.1.json";
     link.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }

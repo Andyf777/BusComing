@@ -10,6 +10,7 @@ const LIMIT = 120;
 const labels = {
   disappeared: "首班消失", jump: "預報跳動", outage: "資料中斷",
   recovered: "核對後補回", upstream: "上一站連續有預報",
+  scheduleShift: "原定首班從預報消失",
 } as const;
 export const eventLabel = (kind: keyof typeof labels) => labels[kind];
 

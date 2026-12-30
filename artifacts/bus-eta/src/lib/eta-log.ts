@@ -16,7 +16,7 @@ export function sample(view: View, at: number) {
     primaryFirst: data?.primaryFirst, check: data?.check, reason: data?.checkReason,
     checkedAt: data?.checkedAt, disruption: data?.disruption,
     forecasts: data?.entries.slice(0, 6).map(e => ({
-      eta: e.eta, scheduled: scheduled(e), dataTime: e.data_timestamp,
+      eta: e.eta, scheduled: scheduled(e), dataTime: e.data_timestamp, diff: e.diff,
     })),
     visible: rows.slice(0, 6).map(e => ({ eta: e.eta, unconfirmed: e.unconfirmed })),
   };

@@ -450,17 +450,19 @@ export function sourceView(source: RouteSource, query: SourceQuery, now: number)
       if (data.companion && data.companion !== candidate && eligible(data.companion, now)) add(data.companion.entry, true);
     } else if (!failed) {
       if (data.held && eligible(data.held, now)) add(data.held.entry, true);
-      if (data.companion && eligible(data.companion, now)) add(data.companion.entry, true);
       data.entries.forEach(entry => {
         if (etaMs(entry) >= now && (source.local || (etaMs(entry) >= data.receivedAt && validDataTime(entry, now)))) add(entry);
         else if (!source.local && !rows.length && etaMs(entry) >= data.receivedAt &&
           eligible({ entry, seenAt: observedAt(data) }, now)) add(entry, true);
       });
+      // A pending follower cannot suppress a lead whose ETA elapsed between polls.
+      if (data.companion && eligible(data.companion, now)) add(data.companion.entry, true);
     }
   }
   const status: RouteStatus = failed ? "error" : query.isPending ? "loading" :
     rows.some(row => row.unconfirmed) || data?.checkReason === "outage" ? "partial" :
     rows.length ? "ready" : "unavailable";
+  rows.sort((a, b) => etaMs(a) - etaMs(b));
   return { source, status, rows, data };
 }
 

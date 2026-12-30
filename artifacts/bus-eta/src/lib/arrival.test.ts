@@ -208,7 +208,7 @@ test("when the follower disappears first, a later missing lead is tracked indepe
   const both = feed(slot(30),slot(65),plan(600));
   t.mock.timers.tick(10000);
   const missingSecond = await poll(route(feed(slot(30),plan(600))),both);
-  assert.deepEqual(rows(missingSecond),[[iso(65),true],[iso(30),false],[iso(600),false]]);
+  assert.deepEqual(rows(missingSecond),[[iso(30),false],[iso(65),true],[iso(600),false]]);
   t.mock.timers.tick(10000);
   const unchanged = await poll(route(feed(slot(30),plan(600))),missingSecond);
   assert.deepEqual(rows(unchanged),rows(missingSecond));
@@ -238,4 +238,18 @@ test("one unchanged forecast cannot validate two different observed arrivals",t=
   assert.deepEqual(stats.taps,{shown:1,missed:1,noVehicle:0});
   assert.equal(stats.windows[2].arrivals.ambiguous,2);
   assert.equal(stats.windows[2].displayRate,null);
+});
+
+test("a pending follower never hides the arrival of the leading vehicle between polls",async t=>{
+  timer(t);
+  const both=feed(slot(14),slot(49),plan(600));
+  t.mock.timers.tick(10_000);
+  const next=await poll(route(feed(slot(14),plan(600))),both);
+  const pendingAt=(seconds:number)=>view(next,start+seconds*1000).rows.filter(r=>r.unconfirmed).map(r=>r.eta);
+  assert.deepEqual(pendingAt(13),[iso(49)]);
+  assert.deepEqual(pendingAt(15),[iso(14),iso(49)]);
+  t.mock.timers.tick(10_000);
+  const after=await poll(route(feed(plan(600))),next);
+  assert.deepEqual(view(after).rows.filter(r=>r.unconfirmed).map(r=>r.eta),[iso(14),iso(49)]);
+  assert.deepEqual(view(after,start+44000).rows.filter(r=>r.unconfirmed).map(r=>r.eta),[iso(49)]);
 });

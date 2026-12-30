@@ -1,142 +1,14 @@
 import React from "react";
-import { SHUTTLE_TIMETABLE, getShuttleDepartures } from "@/lib/shuttle";
-import { useQueries } from "@tanstack/react-query";
-import { getCtbEta, getKmbEta, getGmbEta, getStopDetail, type EtaEntry } from "@/lib/ctb-api";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
+import { SHUTTLE_TIMETABLE } from "@/lib/shuttle";
+import { STATIONS, type Station } from "@/lib/stations";
+import { getStopDetail } from "@/lib/ctb-api";
+import { boardView, scheduled, type RouteSource, type RouteStatus, type Row, type Snapshot } from "@/lib/eta-board";
+import { readReports, recentSamples } from "@/lib/eta-log";
+import { Monitor, upstreamTracker } from "@/lib/monitor";
+import { diagnostics, RESET_KEY } from "@/lib/diagnostics";
+import { EtaReport } from "./EtaReport";
 import { formatEta, formatTime, minutesUntil } from "@/lib/utils";
-
-// ─── Config ──────────────────────────────────────────────────────────────────
-
-const REFRESH_MS = 15_000;
-
-// Shared bus/mini-bus stop location
-const CTB_STOP_ID = "001016";        // CTB stop — 鴨巴甸街, 堅道
-const KMB_103_STOP_ID = "2ECC1DBA0C28E93C"; // KMB stop — 鴨巴甸街, 堅道, 往竹園邨
-const GMB_STOP_ID = 20000018;         // GMB stop — 堅道, 城皇街
-const GMB_ROUTE_ID = 2006738;         // GMB route 31 route_id
-
-interface RouteSource {
-  key: string;
-  displayRoute: string;
-  type: "bus" | "minibus";
-  etaDirection?: "I" | "O";
-  fetchFn: () => Promise<EtaEntry[]>;
-}
-
-const ABERDEEN_ROUTES: RouteSource[] = [
-  {
-    key: "ctb-13",
-    displayRoute: "13",
-    type: "bus",
-    fetchFn: () => getCtbEta("CTB", "002733", "13"),
-  },
-  {
-    key: "ctb-40m",
-    displayRoute: "40M",
-    type: "bus",
-    fetchFn: () => getCtbEta("CTB", CTB_STOP_ID, "40M"),
-  },
-  {
-    key: "ctb-103",
-    displayRoute: "103",
-    type: "bus",
-    etaDirection: "O", // CTB outbound is toward 竹園邨.
-    fetchFn: () => getCtbEta("CTB", CTB_STOP_ID, "103"),
-  },
-  {
-    key: "kmb-103",
-    displayRoute: "103",
-    type: "bus",
-    etaDirection: "I", // KMB uses the opposite direction code for the same destination.
-    fetchFn: () => getKmbEta(KMB_103_STOP_ID, "103", 1),
-  },
-  {
-    key: "gmb-10",
-    displayRoute: "10",
-    type: "minibus",
-    fetchFn: () => getGmbEta(GMB_STOP_ID, 2006706, "謝斐道", "Jaffe Road"),
-  },
-  {
-    key: "gmb-28",
-    displayRoute: "28",
-    type: "minibus",
-    fetchFn: () => getGmbEta(GMB_STOP_ID, 2006476, "銅鑼灣(新會道)", "Causeway Bay (New Praya)"),
-  },
-  {
-    key: "gmb-28s",
-    displayRoute: "28S",
-    type: "minibus",
-    fetchFn: () => getGmbEta(GMB_STOP_ID, 2006508, "銅鑼灣(新會道)", "Causeway Bay (New Praya)"),
-  },
-  {
-    key: "gmb-22a",
-    displayRoute: "22",
-    type: "minibus",
-    fetchFn: () => getGmbEta(GMB_STOP_ID, 2000997, "中環(交易廣場)", "Central (Exchange Square)"),
-  },
-  {
-    key: "gmb-22b",
-    displayRoute: "22",
-    type: "minibus",
-    fetchFn: () => getGmbEta(GMB_STOP_ID, 2003045, "中環(交易廣場)", "Central (Exchange Square)"),
-  },
-  {
-    key: "gmb-22sa",
-    displayRoute: "22S",
-    type: "minibus",
-    fetchFn: () => getGmbEta(GMB_STOP_ID, 2000999, "中環(中環碼頭)", "Central (Ferry Piers)"),
-  },
-  {
-    key: "gmb-22sb",
-    displayRoute: "22S",
-    type: "minibus",
-    fetchFn: () => getGmbEta(GMB_STOP_ID, 2003050, "中環(中環碼頭)", "Central (Ferry Piers)"),
-  },
-  {
-    key: "gmb-31",
-    displayRoute: "31",
-    type: "minibus",
-    fetchFn: () => getGmbEta(GMB_STOP_ID, GMB_ROUTE_ID, "銅鑼灣(謝斐道)", "Causeway Bay (Jaffe Rd)"),
-  },
-];
-
-interface Station {
-  id: string;
-  label: string;
-  name: string;
-  ctbStopId: string;
-  routes: RouteSource[];
-}
-
-const STATIONS: Station[] = [
-  {
-    id: "aberdeen",
-    label: "鴨巴甸街",
-    name: "鴨巴甸街, 堅道",
-    ctbStopId: CTB_STOP_ID,
-    routes: ABERDEEN_ROUTES,
-  },
-  {
-    id: "siu-lam",
-    label: "小欖",
-    name: "小欖村, 青山公路",
-    ctbStopId: "001893",
-    routes: [
-      { key: "ctb-952", displayRoute: "952", type: "bus", etaDirection: "O",
-        fetchFn: () => getCtbEta("CTB", "001893", "952") },
-      { key: "gmb-140m", displayRoute: "140M", type: "minibus",
-        fetchFn: () => getGmbEta(20002043, 2004598, "青衣站", "Tsing Yi Station") },
-      { key: "shuttle-tsuen-wan", displayRoute: "穿梭", type: "bus",
-        fetchFn: async () => getShuttleDepartures() },
-    ],
-  },
-];
-
-// ─── Extended entry type ──────────────────────────────────────────────────────
-
-interface RichEtaEntry extends EtaEntry {
-  displayRoute: string;
-  type: "bus" | "minibus";
-}
 
 // ─── Hooks ───────────────────────────────────────────────────────────────────
 
@@ -150,46 +22,74 @@ function useStopDetail(station: Station) {
   })[0];
 }
 
-function useAllEtas(station: Station) {
+function useAllEtas(station: Station, monitor: Monitor) {
+  const client = useQueryClient();
   return useQueries({
-    queries: station.routes.map((src) => ({
-      queryKey: ["eta", station.id, src.key],
-      queryFn: src.fetchFn,
-      refetchInterval: REFRESH_MS,
-      staleTime: 10_000,
-      retry: 2,
-    })),
+    queries: station.routes.map((src) => {
+      const queryKey = ["eta", station.id, src.key];
+      return {
+        queryKey,
+        queryFn: () => monitor.query(station.id, src, client.getQueryData<Snapshot>(queryKey), {
+          publish: data => client.setQueryData(queryKey, data),
+          refetch: () => { void client.refetchQueries({ queryKey, exact: true, type: "active" }, { cancelRefetch: false }); },
+        }),
+        refetchOnReconnect: "always" as const,
+        staleTime: 10_000,
+        networkMode: src.local ? "always" as const : "online" as const,
+        retry: false,
+      };
+    }),
   });
 }
 
 // ─── Sub-components ──────────────────────────────────────────────────────────
 
-type RouteStatus = "ready" | "loading" | "unavailable" | "error";
-
-function RouteBadge({ type, label, status = "ready" }: {
+function RouteBadge({ type, label, status = "ready", report }: {
   type: "bus" | "minibus";
   label: string;
   status?: RouteStatus;
+  report?: () => void;
 }) {
+  const timer = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const cancel = () => clearTimeout(timer.current);
+  React.useEffect(() => cancel, []);
   const isMinibus = type === "minibus";
   const statusLabel = {
     ready: "已有到站預報",
     loading: "載入中",
     unavailable: "暫未提供到站預報",
-    error: "連線失敗，正在重試",
+    error: "部分或全部來源失效，稍後重試",
+    partial: "部分預報待確認",
   }[status];
-  const colors = status === "error"
+  const colors = status === "error" || status === "partial"
     ? "bg-orange-100 text-orange-800 border-orange-500"
     : status === "loading" || status === "unavailable"
       ? "bg-stone-200 text-stone-600 border-stone-400"
       : isMinibus
         ? "bg-foreground text-background border-foreground"
         : "bg-transparent text-foreground border-foreground";
+  const hint = report ? "。長按或按 Enter 記錄到站情況" : "";
   return (
     <span
+      role={report ? "button" : undefined}
+      tabIndex={report ? 0 : undefined}
+      onKeyDown={report && (e => {
+        if (!e.repeat && (e.key === "Enter" || e.key === " ")) {
+          e.preventDefault();
+          report();
+        }
+      })}
+      onPointerDown={report && (e => {
+        if (e.button !== 0 || !e.isPrimary) return;
+        cancel();
+        timer.current = setTimeout(report, 650);
+      })}
+      onPointerUp={cancel} onPointerLeave={cancel} onPointerCancel={cancel}
+      onContextMenu={report && (e => e.preventDefault())}
+      style={report ? { WebkitTouchCallout: "none", userSelect: "none" } : undefined}
       data-status={status}
-      title={statusLabel}
-      aria-label={`${isMinibus ? "小巴" : "巴士"} ${label}：${statusLabel}`}
+      title={statusLabel + hint}
+      aria-label={`${isMinibus ? "小巴" : "巴士"} ${label}：${statusLabel}${hint}`}
       className={`font-mono text-sm tracking-tight leading-none px-2 py-1 shrink-0 min-w-[44px] text-center border ${colors}`}
     >
       {label}
@@ -197,21 +97,22 @@ function RouteBadge({ type, label, status = "ready" }: {
   );
 }
 
-function EtaRow({ entry }: { entry: RichEtaEntry }) {
-  const mins = minutesUntil(entry.eta);
-  const isArriving = mins !== null && mins <= 1;
+function EtaRow({ entry, now }: { entry: Row; now: number }) {
+  const mins = minutesUntil(entry.eta, now);
+  const isArriving = !entry.unconfirmed && !scheduled(entry) && mins !== null && mins <= 1;
+  const remark = entry.unconfirmed ? "上次預報" : entry.rmk_tc || (scheduled(entry) ? "原定班次" : "");
 
   return (
     <div className="grid grid-cols-[1fr_auto] gap-4 py-3 border-b border-muted-foreground/30 items-center">
       <div className="flex flex-row items-center gap-3 min-w-0">
-        <RouteBadge type={entry.type} label={entry.displayRoute} />
+        <RouteBadge type={entry.type} label={entry.displayRoute} status={entry.unconfirmed ? "partial" : "ready"} />
         <div className="min-w-0 flex flex-col">
           <div className="text-foreground font-bold text-base tracking-tight truncate leading-tight">
             {entry.dest_tc || entry.dest_en}
           </div>
-          {entry.rmk_tc && entry.rmk_tc !== "原定班次" && entry.rmk_tc !== "未開出" && (
+          {remark && (
             <div className="text-muted-foreground text-xs uppercase tracking-widest font-mono">
-              {entry.rmk_tc}
+              {remark}
             </div>
           )}
         </div>
@@ -223,9 +124,9 @@ function EtaRow({ entry }: { entry: RichEtaEntry }) {
             isArriving ? "text-accent" : "text-foreground"
           }`}
         >
-          {entry.co === "SHUTTLE" && mins !== null && mins <= 1
+          {entry.unconfirmed ? "待確認" : entry.co === "SHUTTLE" && mins !== null && mins <= 1
             ? (mins <= 0 ? "開出" : "即將開出")
-            : formatEta(entry.eta)}
+            : scheduled(entry) && mins === 0 ? "原定時間" : formatEta(entry.eta, now)}
         </div>
         {entry.eta && (
           <div className="text-muted-foreground font-mono text-xs tabular-nums uppercase tracking-widest">
@@ -328,6 +229,17 @@ function SyncButton({
 // ─── Main board ──────────────────────────────────────────────────────────────
 
 export default function BusBoard() {
+  React.useEffect(() => {
+    readReports(Date.now());
+    const reset = (event: StorageEvent) => {
+      if (event.key !== RESET_KEY && event.key !== null) return;
+      diagnostics.token();
+      recentSamples.clear();
+      upstreamTracker.clear();
+    };
+    window.addEventListener("storage", reset);
+    return () => window.removeEventListener("storage", reset);
+  }, []);
   const [selectedId, setSelectedId] = React.useState(STATIONS[0].id);
   const station = STATIONS.find((item) => item.id === selectedId)!;
 
@@ -368,64 +280,86 @@ export default function BusBoard() {
 
 function StationBoard({ station }: { station: Station }) {
   const stopQuery = useStopDetail(station);
-  const etaQueries = useAllEtas(station);
+  const [monitor] = React.useState(() => new Monitor());
+  const etaQueries = useAllEtas(station, monitor);
 
   const stopName = stopQuery.data?.name_tc ?? stopQuery.data?.name_en ?? station.name;
-  const isLoading = etaQueries.some((q) => q.isLoading);
-  const isError = etaQueries.every((q) => q.isError);
-  const isFetching = etaQueries.some((q) => q.isFetching);
+  const isFetching = etaQueries.some(q => q.isFetching);
+  const client = useQueryClient();
+  const [offline, setOffline] = React.useState(() => !navigator.onLine);
+  const [reportRoute, setReportRoute] = React.useState<string>();
+  const [, tick] = React.useReducer(n => n + 1, 0);
 
-  function getRouteStatus(route: string): RouteStatus {
-    const sources = station.routes
-      .map((src, i) => ({ src, query: etaQueries[i] }))
-      .filter(({ src }) => src.displayRoute === route);
-    if (sources.some(({ src, query }) => !query.isError &&
-      (query.data ?? []).some((entry) => entry.eta &&
-        (!src.etaDirection || entry.dir === src.etaDirection)))) return "ready";
-    if (sources.some(({ query }) => query.isLoading)) return "loading";
-    if (sources.some(({ query }) => query.isError)) return "error";
-    return "unavailable";
-  }
+  const refetchAll = React.useCallback(() => {
+    void client.refetchQueries(
+      { queryKey: ["eta", station.id], type: "active" },
+      { cancelRefetch: false },
+    );
+  }, [client, station.id]);
 
-  function refetchAll() {
-    etaQueries.forEach((q) => q.refetch());
-  }
-
-  // Tick every second so staleness updates live
-  const [now, setNow] = React.useState(() => Date.now());
   React.useEffect(() => {
-    const id = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, []);
+    monitor.active = true;
+    const flush = () => { recentSamples.pause(); diagnostics.read(Date.now()); };
+    const timer = setInterval(() => {
+      tick();
+      const keys = monitor.clock.due(station.routes, key => {
+        const state = client.getQueryState<Snapshot>(["eta", station.id, key]);
+        return { data: state?.data, failed: state?.status === "error" };
+      }, Date.now(), document.visibilityState === "visible", navigator.onLine);
+      if (keys.size) void client.refetchQueries({
+        queryKey: ["eta", station.id], type: "active",
+        predicate: query => keys.has(String(query.queryKey[2])),
+      }, { cancelRefetch: false });
+    }, 1000);
+    const disconnected = () => {
+      setOffline(true);
+      for (const source of station.routes) {
+        if (!source.local) diagnostics.offline(station.id, source, Date.now());
+      }
+    };
+    const connected = () => setOffline(false);
+    const resume = () => {
+      if (document.visibilityState !== "visible") { flush(); return; }
+      tick();
+      refetchAll();
+    };
+    window.addEventListener("pagehide", flush);
+    window.addEventListener("offline", disconnected);
+    window.addEventListener("online", connected);
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("pageshow", resume);
+    window.addEventListener("focus", resume);
+    return () => {
+      clearInterval(timer);
+      monitor.active = false;
+      flush();
+      window.removeEventListener("pagehide", flush);
+      window.removeEventListener("offline", disconnected);
+      window.removeEventListener("online", connected);
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("pageshow", resume);
+      window.removeEventListener("focus", resume);
+    };
+  }, [refetchAll, client, monitor, station]);
 
-  const lastUpdatedAt = Math.max(...etaQueries.map((q) => q.dataUpdatedAt ?? 0));
+  const now = Date.now();
+  const board = boardView(station.routes, etaQueries.map((q, i) => ({
+    data: q.data,
+    isPending: q.isPending && !q.isPaused,
+    isError: q.isError || q.isPaused || (offline && !station.routes[i].local),
+  })), now);
+  React.useEffect(() => {
+    if (document.visibilityState === "visible") board.views.forEach(view => recentSamples.record(view, now));
+  }, [board.views, now]);
+
+  const { rows: allEntries, lastUpdatedAt, routeStatus, partial } = board;
   const lastUpdated = lastUpdatedAt
     ? new Date(lastUpdatedAt).toLocaleTimeString("en-GB", {
-        hour: "2-digit",
-        minute: "2-digit",
-        second: "2-digit",
+        timeZone: "Asia/Hong_Kong", hour: "2-digit", minute: "2-digit", second: "2-digit",
       })
     : null;
-  const secondsStale = lastUpdatedAt ? Math.floor((now - lastUpdatedAt) / 1000) : null;
-  const isStale = !isFetching && secondsStale !== null && secondsStale > 20;
-
-  // Merge all ETA entries — deduplicate by route+ETA timestamp, sort by arrival
-  const seen = new Set<string>();
-  const allEntries: RichEtaEntry[] = [];
-
-  etaQueries.forEach((q, i) => {
-    const src = station.routes[i];
-    (q.data ?? []).forEach((entry) => {
-      if (src.etaDirection && entry.dir !== src.etaDirection) return;
-      if (!entry.eta) return;
-      const key = `${src.displayRoute}-${entry.eta}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      allEntries.push({ ...entry, displayRoute: src.displayRoute, type: src.type });
-    });
-  });
-
-  allEntries.sort((a, b) => new Date(a.eta!).getTime() - new Date(b.eta!).getTime());
+  const secondsStale = Math.floor((now - lastUpdatedAt) / 1000);
+  const isStale = secondsStale > 20;
 
   // Unique routes for the header (in display order, no duplicates)
   const headerRoutes: RouteSource[] = [];
@@ -465,7 +399,8 @@ function StationBoard({ station }: { station: Station }) {
           <div className="flex flex-wrap gap-1.5 flex-1">
             {headerRoutes.map((src) => (
               <RouteBadge key={src.key} type={src.type} label={src.displayRoute}
-                status={getRouteStatus(src.displayRoute)} />
+                report={src.local ? undefined : () => setReportRoute(src.displayRoute)}
+                status={routeStatus(src.displayRoute)} />
             ))}
           </div>
         </div>
@@ -479,9 +414,9 @@ function StationBoard({ station }: { station: Station }) {
         </div>
 
         <div className="flex flex-col">
-          {isLoading ? (
+          {!allEntries.length && board.loading ? (
             <LoadingRow />
-          ) : isError ? (
+          ) : !allEntries.length && board.error ? (
             <div className="flex flex-col items-center justify-center py-24 text-muted-foreground">
               <p className="font-mono text-2xl uppercase tracking-widest">System Error</p>
             </div>
@@ -490,7 +425,8 @@ function StationBoard({ station }: { station: Station }) {
           ) : (
             allEntries.map((entry) => (
               <EtaRow
-                key={`${entry.displayRoute}-${entry.eta_seq}-${entry.eta}`}
+                key={`${entry.source}-${entry.dir}-${entry.seq}-${entry.eta_seq}-${entry.eta}-${entry.dest_tc}`}
+                now={now}
                 entry={entry}
               />
             ))
@@ -498,11 +434,13 @@ function StationBoard({ station }: { station: Station }) {
         </div>
       </main>
 
+      {reportRoute && <EtaReport station={station} route={reportRoute} close={() => setReportRoute(undefined)} />}
+
       {/* Footer */}
       <footer className="mt-4 pt-3 border-t border-muted-foreground/30 flex items-center justify-between font-mono text-xs uppercase tracking-[0.2em] text-muted-foreground">
         <div className="flex items-center gap-4">
           <span className={isFetching ? "animate-pulse" : ""}>
-            Status: {isFetching ? "Syncing" : "Active"}
+            Status: {board.error ? "Offline" : partial ? "Partial" : isFetching ? "Syncing" : "Active"}
           </span>
           {lastUpdated && (
             <span className={isStale ? "text-destructive" : ""}>
@@ -535,6 +473,7 @@ function LiveClock() {
       </div>
       <div className="font-mono font-bold text-2xl tabular-nums tracking-tighter leading-none text-foreground">
         {time.toLocaleTimeString("en-GB", {
+          timeZone: "Asia/Hong_Kong",
           hour: "2-digit",
           minute: "2-digit",
           second: "2-digit",

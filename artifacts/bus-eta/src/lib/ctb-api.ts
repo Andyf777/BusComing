@@ -1,3 +1,5 @@
+import { GmbClock } from "./gmb-clock.ts";
+const gmbClock = new GmbClock();
 const CTB_BASE = "/api/ctb";
 const KMB_BASE = "/api/kmb";
 const GMB_BASE = "/api/gmb";
@@ -32,119 +34,187 @@ export interface EtaEntry {
   dest_en: string;
   eta_seq: number;
   eta: string | null;
+  diff?: number; // GMB minutes as reported, independent of the device clock
   rmk_tc: string;
   rmk_en: string;
   data_timestamp: string;
 }
 
-// ─── GMB raw types ────────────────────────────────────────────────────────────
+const CTB_DIRECT = "https://rt.data.gov.hk/v2/transport/citybus";
+const KMB_DIRECT = "https://data.etabus.gov.hk/v1/transport/kmb";
+export const REQUEST_MS = 7_000;
+export const MAX_FEED_AGE = 90_000;
+export const MAX_ENTRY_AGE = 120_000;
 
-interface GmbEtaItem {
-  eta_seq: number;
-  diff: number;
-  timestamp: string;
-  remarks_tc: string | null;
-  remarks_sc: string | null;
-  remarks_en: string | null;
+export interface Forecast {
+  via: "direct" | "proxy" | "route-stop" | "stop-eta" | "route-proxy" | "timetable";
+  clock?: ReturnType<GmbClock["measure"]>;
+  receivedAt: number;
+  generatedAt?: number;
+  entries: EtaEntry[];
+  availability?: "disabled" | "missing";
+}
+
+export interface GmbStop {
+  stopId: number;
+  routeId: number;
+  destTc: string;
+  destEn: string;
+  routeSeq: number;
+  stopSeq: number;
 }
 
 interface GmbRouteEta {
-  route_id: number;
+  route_id?: number; // implicit in /eta/route-stop/{routeId}/{stopId}
   route_seq: number;
   stop_seq: number;
   enabled: boolean;
-  eta: GmbEtaItem[];
+  eta?: {
+    eta_seq: number;
+    diff?: number;
+    timestamp: string;
+    remarks_tc: string | null;
+    remarks_en: string | null;
+  }[];
 }
 
-interface GmbStopEtaResponse {
-  data: GmbRouteEta[];
+type ResponseData<T> = { data: T; generated_timestamp?: string };
+
+async function request<T>(url: string, onDate?: (date: number) => void, timeout = REQUEST_MS): Promise<ResponseData<T>> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  try {
+    const response = await fetch(url, { signal: controller.signal, cache: "no-store" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    onDate?.(Date.parse(response.headers.get("date") ?? ""));
+    const body = await response.json();
+    if (body?.data == null) throw new Error("Invalid response");
+    return body;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-// ─── Helpers ──────────────────────────────────────────────────────────────────
-
-async function get<T>(url: string): Promise<T> {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`HTTP ${res.status}: ${url}`);
-  const json = await res.json();
-  return json.data as T;
+async function feed<T>(url: string, via: Forecast["via"], timeout = REQUEST_MS) {
+  const start = Date.now();
+  let serverTime: number | undefined;
+  const { data, generated_timestamp } = await request<T[]>(url, date => { serverTime = date; }, timeout);
+  if (!Array.isArray(data)) throw new Error("Invalid ETA list");
+  const receivedAt = Date.now();
+  const generatedAt = generated_timestamp == null ? undefined : Date.parse(generated_timestamp);
+  if (generatedAt != null && (!Number.isFinite(generatedAt) ||
+      receivedAt - generatedAt >= MAX_FEED_AGE || generatedAt > receivedAt + 60_000)) {
+    throw new Error("Invalid or stale feed time");
+  }
+  const clock = via === "direct" && url.startsWith(GMB_DIRECT_BASE + "/eta/stop/")
+    ? gmbClock.measure(start, receivedAt, generatedAt, serverTime) : undefined;
+  return { data, receivedAt, generatedAt, via, clock };
 }
 
-async function getRaw<T>(url: string): Promise<T> {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`HTTP ${res.status}: ${url}`);
-  return res.json() as Promise<T>;
+export async function getRouteStops(company: string, route: string, dir: "inbound" | "outbound") {
+  return (await request<RouteStop[]>(`${CTB_BASE}/route-stop/${company}/${route}/${dir}`)).data;
 }
 
-// ─── CTB / NWFB ──────────────────────────────────────────────────────────────
-
-export async function getRouteStops(
-  company: string,
-  route: string,
-  dir: "inbound" | "outbound"
-): Promise<RouteStop[]> {
-  return get<RouteStop[]>(`${CTB_BASE}/route-stop/${company}/${route}/${dir}`);
+export async function getStopDetail(stopId: string) {
+  return (await request<StopDetail>(`${CTB_BASE}/stop/${stopId}`)).data;
 }
 
-export async function getStopDetail(stopId: string): Promise<StopDetail> {
-  return get<StopDetail>(`${CTB_BASE}/stop/${stopId}`);
+export function validDataTime(entry: EtaEntry, now: number): boolean {
+  if (!entry.data_timestamp) return true;
+  const time = Date.parse(entry.data_timestamp);
+  return Number.isFinite(time) && now - time < MAX_ENTRY_AGE && time <= now + 60_000;
 }
 
-export async function getCtbEta(
-  company: string,
-  stopId: string,
-  route: string
-): Promise<EtaEntry[]> {
-  return get<EtaEntry[]>(`${CTB_BASE}/eta/${company}/${stopId}/${route}`);
+// Each request has one alternate path. Do not multiply these attempts with
+// query-level retries when an operator is unavailable.
+async function busForecast(company: string, stop: string, route: string, path: string,
+                           direct: string, proxy: string, direction?: string,
+                           check?: "direct" | "stop-eta"): Promise<Forecast> {
+  async function read(base: string, via: "proxy" | "direct" | "stop-eta") {
+    const { data, ...info } = await feed<EtaEntry & { service_type?: number }>(base + path, via);
+    const entries = data.filter(e => e.co === company && e.route === route &&
+      (!e.stop || e.stop === stop) && (!direction || e.dir === direction) &&
+      (company !== "KMB" || e.service_type == null || Number(e.service_type) === 1));
+    if (entries.some(e => e.eta) && !entries.some(e => e.eta &&
+        Number.isFinite(Date.parse(e.eta)) && validDataTime(e, info.receivedAt))) {
+      throw new Error("Stale or invalid bus predictions");
+    }
+    return { ...info, entries };
+  }
+  if (check) return read(direct, check);
+  return read(proxy, "proxy").catch(() => read(direct, "direct"));
 }
 
-// ─── KMB ─────────────────────────────────────────────────────────────────────
-
-export async function getKmbEta(
-  stopId: string,
-  route: string,
-  serviceType = 1
-): Promise<EtaEntry[]> {
-  return get<EtaEntry[]>(`${KMB_BASE}/eta/${stopId}/${route}/${serviceType}`);
+export function getCtbEta(company: string, stop: string, route: string, direction?: string, directOnly = false) {
+  return busForecast(company, stop, route, `/eta/${company}/${stop}/${route}`, CTB_DIRECT, CTB_BASE, direction, directOnly ? "direct" : undefined);
 }
 
-// ─── GMB ─────────────────────────────────────────────────────────────────────
+export function getKmbEta(stop: string, route: string, direction: string) {
+  return busForecast("KMB", stop, route, `/eta/${stop}/${route}/1`, KMB_DIRECT, KMB_BASE, direction);
+}
 
-// The official GMB endpoint supports browser CORS. Fetch it directly so a
-// failed Pages-to-GMB connection does not hide every minibus route. Retain the
-// same-origin proxy as a fallback and share concurrent requests for one stop.
-const gmbStopRequests = new Map<number, Promise<GmbStopEtaResponse>>();
+// The all-routes stop feed is independent of the route-specific cache.
+// Apply exactly the same operator, direction and service filters to both.
+export function checkKmbStop(stop: string, route: string, direction: string) {
+  return busForecast("KMB", stop, route, `/stop-eta/${stop}`, KMB_DIRECT, KMB_BASE, direction, "stop-eta");
+}
 
-function getGmbStopEta(stopId: number): Promise<GmbStopEtaResponse> {
-  const existing = gmbStopRequests.get(stopId);
+// Only share in-flight stop queries. A slow route-specific check cannot hold up
+// other routes at the stop, and neither success nor failure sticks across polls.
+type GmbFeed = Awaited<ReturnType<typeof feed<GmbRouteEta>>>;
+const stopRequests = new Map<number, Promise<GmbFeed>>();
+
+function getGmbStop(stopId: number) {
+  const existing = stopRequests.get(stopId);
   if (existing) return existing;
-
-  const request = getRaw<GmbStopEtaResponse>(`${GMB_DIRECT_BASE}/eta/stop/${stopId}`)
-    .catch(() => getRaw<GmbStopEtaResponse>(`${GMB_BASE}/eta/stop/${stopId}`))
-    .finally(() => gmbStopRequests.delete(stopId));
-  gmbStopRequests.set(stopId, request);
-  return request;
+  const path = `/eta/stop/${stopId}`;
+  const shared = feed<GmbRouteEta>(GMB_DIRECT_BASE + path, "direct")
+    .catch(() => feed<GmbRouteEta>(GMB_BASE + path, "proxy"))
+    .finally(() => stopRequests.delete(stopId));
+  stopRequests.set(stopId, shared);
+  return shared;
 }
 
-export async function getGmbEta(
-  stopId: number,
-  routeId: number,
-  destTc: string,
-  destEn: string
-): Promise<EtaEntry[]> {
-  const res = await getGmbStopEta(stopId);
-  const match = res.data.find((r) => r.route_id === routeId);
-  if (!match || !match.enabled) return [];
+export async function getGmbForecast(
+  target: Omit<GmbStop, "routeSeq" | "stopSeq"> & Partial<Pick<GmbStop, "routeSeq" | "stopSeq">>,
+  checkRoute = false,
+): Promise<Forecast> {
+  const { stopId, routeId, destTc, destEn, routeSeq, stopSeq } = target;
+  const path = `/eta/route-stop/${routeId}/${stopId}`;
+  const deadline = Date.now() + REQUEST_MS;
+  const { data, ...info } = checkRoute
+    ? await feed<GmbRouteEta>(GMB_DIRECT_BASE + path, "route-stop", 3500)
+      .catch(error => {
+        const left = Math.min(REQUEST_MS, deadline - Date.now());
+        if (left <= 0) throw error;
+        return feed<GmbRouteEta>(GMB_BASE + path, "route-proxy", left);
+      })
+    : await getGmbStop(stopId);
+  const matches = data.filter(r =>
+    (r.route_id === routeId || (checkRoute && r.route_id == null)) &&
+    (routeSeq == null || r.route_seq === routeSeq) &&
+    (stopSeq == null || r.stop_seq === stopSeq));
+  const active = matches.filter(r => r.enabled === true);
+  if (!active.length) {
+    return { ...info, entries: [], availability: matches.length ? "disabled" : "missing" };
+  }
+  const entries = active.flatMap(r => {
+    if (!Array.isArray(r.eta)) throw new Error("Invalid minibus predictions");
+    return r.eta.map((item): EtaEntry => ({
+      co: "GMB", route: String(routeId), dir: String(r.route_seq),
+      seq: r.stop_seq, stop: String(stopId),
+      eta_seq: item.eta_seq, eta: item.timestamp || null,
+      diff: Number.isFinite(item.diff) ? item.diff : undefined,
+      dest_tc: destTc, dest_en: destEn,
+      rmk_tc: item.remarks_tc ?? "", rmk_en: item.remarks_en ?? "",
+      // Response time is recorded separately in generatedAt. No fix time is supplied.
+      data_timestamp: "",
+    }));
+  });
+  return { ...info, entries };
+}
 
-  return match.eta.map((item): EtaEntry => ({
-    co: "GMB",
-    route: String(routeId),
-    dir: String(match.route_seq),
-    eta_seq: item.eta_seq,
-    eta: item.timestamp || null,
-    dest_tc: destTc,
-    dest_en: destEn,
-    rmk_tc: item.remarks_tc ?? "",
-    rmk_en: item.remarks_en ?? "",
-    data_timestamp: item.timestamp,
-  }));
+// Preserve the simple stop API for callers that only need a list.
+export async function getGmbEta(stopId: number, routeId: number, destTc: string, destEn: string) {
+  return (await getGmbForecast({ stopId, routeId, destTc, destEn })).entries;
 }
